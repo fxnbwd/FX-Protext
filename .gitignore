@@ -1,0 +1,30 @@
+# Build output and release assets
+/.scratch/
+/dist/
+*.o
+*.kpm
+*.kpm.sha256
+__pycache__/
+*.pyc
+
+# Local device data and diagnostics
+*.btf
+vmlinux
+*.img
+*.log
+*.dump
+/logs/
+/snapshots/
+/dmesg*
+/logcat*
+
+# Local credentials and editor settings
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+/.vscode/
+/.idea/
