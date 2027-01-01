@@ -35,6 +35,11 @@ DIRECT_OUTPUT := FX-Protext-direct.kpm
 EXACT_OUTPUT := FX-Protext-exact.kpm
 HOSTCC ?= cc
 HOST_CFLAGS ?= -O2 -Wall -Wextra -Werror
+# clang emits the KPM_* info globals in the reverse of the order gcc used for
+# 1.0.0 .. 1.0.6, and some managers resolve version= with a scan that depends on
+# the shipped layout. Reordering the NUL separated section is a pure permutation.
+PYTHON ?= python3
+KPM_INFO_NORMALIZE := $(PYTHON) ../tests/kpm_info_normalize.py
 LIBBPF_LIBS ?= -lbpf
 BTF_PROBE := ../.scratch/kpm-btf-probe
 
@@ -81,41 +86,48 @@ check-replay: $(BTF_PROBE) check-rmt
 
 $(OUTPUT): $(OBJS)
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(TARGETS_OUTPUT): fxg_boot_targets.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(RMT_OUTPUT): fxg_rmt.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(UNIVERSAL_OUTPUT): fxg_universal.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(HYBRID_OUTPUT): fxg_hybrid.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(DIRECT_OUTPUT): fxg_direct.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
 $(EXACT_OUTPUT): fxg_exact.o
 	$(CC) -r -o $@ $^
+	@$(KPM_INFO_NORMALIZE) $@
 
-fxg_exact.o: fxg_kpm.c fxg_exact_rm.h fxg_hybrid.h fxg_rmt.h fxg_btf.h btf_schema.h Makefile
+fxg_exact.o: fxg_kpm.c fxg_exact_rm.h fxg_hybrid.h fxg_rmt.h fxg_vfs_trunc.h fxg_btf.h btf_schema.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_DIRECT -DFXG_EXACT_RM -c -o $@ $<
 
-fxg_direct.o: fxg_kpm.c fxg_hybrid.h fxg_rmt.h fxg_btf.h btf_schema.h Makefile
+fxg_direct.o: fxg_kpm.c fxg_hybrid.h fxg_rmt.h fxg_vfs_trunc.h fxg_btf.h btf_schema.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_DIRECT -c -o $@ $<
 
-fxg_hybrid.o: fxg_kpm.c fxg_hybrid.h fxg_rmt.h fxg_btf.h btf_schema.h Makefile
+fxg_hybrid.o: fxg_kpm.c fxg_hybrid.h fxg_rmt.h fxg_vfs_trunc.h fxg_btf.h btf_schema.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_HYBRID -c -o $@ $<
 
-fxg_universal.o: fxg_kpm.c fxg_rmt.h fxg_btf.h btf_schema.h Makefile
+fxg_universal.o: fxg_kpm.c fxg_rmt.h fxg_vfs_trunc.h fxg_btf.h btf_schema.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_UNIVERSAL -c -o $@ $<
 
-fxg_rmt.o: fxg_kpm.c fxg_rmt.h Makefile
+fxg_rmt.o: fxg_kpm.c fxg_rmt.h fxg_vfs_trunc.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_RMT_PROFILE -c -o $@ $<
 
-fxg_boot_targets.o: fxg_kpm.c Makefile
+fxg_boot_targets.o: fxg_kpm.c fxg_vfs_trunc.h Makefile
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(KPM_CFLAGS) $(INCLUDE_FLAGS) -DFXG_BOOT_TARGETS -c -o $@ $<
 
 $(OBJS): fxg_kpm.c Makefile

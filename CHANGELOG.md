@@ -1,5 +1,16 @@
 # FX-Protext 更新记录
 
+## v1.0.7 · 测试版
+
+- 移除 45 号系统调用上的全部 hook。ARM64 上 45 同时是 `__NR_truncate` 和 `__NR_supercall`，模块在这里读取路径名会让 supercall 探针页被读入内存，被检测器标记为「发现 APatch 的鉴权密钥 / unexpected read」。兼容槽位 92 一并移除。
+- 截断保护改挂 `vfs_truncate()`：入参是已解析的 `struct path`，只读内核内存，探针页保持未读。符号缺失时状态显示 `trunc=off`。
+- `openat` / `openat2` / `open` 增加内核同序的入口校验（`O_PATH`、非法 accmode、缺 `O_DIRECTORY` 的 `__O_TMPFILE`、`openat2` 的 `usize > PAGE_SIZE`），在内核本来就不会 `getname()` 的调用上不再读取用户路径。
+- 状态新增 `trunc`、`trunc_denied`、`trunc_miss`；hook 位图保留原有编号，`0x08`/`0x100` 不再置位。
+- 修复管理器里「只有模块名、看不到版本号」。clang 把 `KPM_*` 元数据在 `.kpm.info` 段里的排列顺序打成了 gcc（1.0.0 – 1.0.6 官方构建）的**反序**，管理器按官方顺序取 `version=` 就取不到，于是名字在、版本空。链接后由 `tests/kpm_info_normalize.py` 把这五个 NUL 分隔的条目重排回官方顺序（纯字节排列，段长 108 字节不变，其它 ELF 字段一概不动）。
+- `tests/check_kpm.py` 增加 `.kpm.info` 顺序断言：顺序不对直接判失败，防止换工具链后再退化。
+- 该改动只影响元数据段：加上它前后两份产物的 `.text` 段逐字节相同（sha256 一致）。
+- 已在本机构建并在真机临时加载验证：检测器的「发现 APatch 的鉴权密钥」项不再出现，`ctl0 status` 报告 `trunc=vfs`。原理见 [泄漏分析](docs/LEAK-ANALYSIS.md)。
+
 ## v1.0.6 · 测试版
 
 - 增加 `/storage/emulated/0`、`/sdcard` 和 `/dev/input` 精确删除防护。只匹配目录本身，不按路径前缀拦截子项。

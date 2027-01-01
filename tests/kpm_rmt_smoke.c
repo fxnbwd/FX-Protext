@@ -460,7 +460,7 @@ static int check_routing(void)
 static int test_early_identity(const char *alias)
 {
     const uint32_t unavailable[] = { 0, UNMAPPED };
-    char status[320];
+    char status[384];
 
     /* Before the subject can be identified, a denial is not an RMT miss. */
     for (size_t i = 0; i < COUNT(unavailable); ++i) {
@@ -501,7 +501,7 @@ int main(int argc, char **argv)
                                             O_RDWR | O_APPEND, O_RDWR | O_PATH };
     const unsigned int destructive[] = { 0x125d, 0x125f, 0x1269, 0x1277, 0x127d, 0x127f };
     const char *node = "/dev/block/sdf10", *alias = "/dev/block/by-name/modemst1";
-    char status[320];
+    char status[384];
 #ifdef TEST_UNIVERSAL
     CHECK(argc == 2);
 #if defined(TEST_DIRECT) || defined(TEST_HYBRID)
