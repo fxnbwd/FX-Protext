@@ -79,10 +79,22 @@ PASS direct standard: 8 kernel versions, load-file/boot-completed, no parameters
 `kpm_rm_smoke.c` 在 clang + bionic 下有 2 条断言失败（`RM(i, deny[j]) == -EACCES`、`check_commands`）。
 用**上游 1.0.6 源码**在同一工具链下编译，失败行与返回值完全相同（`DENY-FAIL j=0..7 ret=1`），说明是该 mock 与 GCC/Linux 之外的组合差异（它假定 `has_syscall_wrapper` 与 `copy_kind` 的某种组合），与 1.0.7 的改动无关；本次没有改动 `rm` 相关代码路径。
 
-## 6. 还没做的
+## 6. 真机验证
 
-- 没有在真机上加载（需要 KernelPatch 加载器，且会改变当前系统的 hook 状态）；
-- 没有做 ARM32 compat 的实机验证（测试里是 mock）。
+环境：OnePlus PLQ110 / Android 16 / `6.6.66-android15`（安全补丁 2025-12-01）/ SukiSU Nova 的 KernelPatch 运行时。
+
+加载方式：**KPM 安装 + 自启动**（不嵌入 boot.img，走 `/data/adb/ap/kpm/` 那条路径），重启一次生效。
+
+结果：
+
+- 管理器里那行恢复成 `FX-Protext` + `1.0.7 · 枫绪`，下面显示 `已加载 · 自启动`，描述行正常 —— 元数据完整，不再只有名字；
+- 春秋 Native check 的异常项里**不再出现「发现 APatch 的鉴权密钥」**（重启后只剩 USB 调试、签发状态这两项与本模块无关的提示）；
+- 重启全程无 bootloop、无卡第一屏、SIM/数据正常，卸载与重载均可复现。
+
+![真机 1.0.7：版本号正常显示，检测项无 APatch 鉴权密钥](docs/img/device-1.0.7.jpg)
+
+还没核对的一项：`ctl0 status` 的 `trunc` 字段（截图里没有），下个版本补一张 status 输出。
+
 
 ## 7. `.kpm.info` 字段顺序（管理器看不到版本号）
 
