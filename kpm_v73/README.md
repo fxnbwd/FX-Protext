@@ -7,6 +7,19 @@
 集成 KernelPatch/KPM runtime，并且管理器提供 KPM 加载能力时，下面的
 `.kpm` 文件才可加载。
 
+## 1.0.7 鉴权槽位修复
+
+**不要在 45 号系统调用上挂 hook。** ARM64 上它既是 `__NR_truncate` 也是 `__NR_supercall`；在这里读取 `arg0` 会让探针页被读入内存，检测器据此报出「发现 APatch 的鉴权密钥」（`Target call: 0→1, unexpected read`）。本版删除 45 与兼容槽位 92 的注册，截断保护改挂 `vfs_truncate()`，并且只读内核内存。`ctl0 status` 新增：
+
+| 字段 | 含义 |
+| --- | --- |
+| `trunc=vfs` | `vfs_truncate()` 已挂上，45 号槽位未触碰 |
+| `trunc=off` | 符号缺失或 hook 失败，`truncate(2)` 只受 open 与块层保护 |
+| `trunc_denied` | 被 VFS 层拒绝的次数 |
+| `trunc_miss` | `d_path()` 无法还原路径的次数（此时放行） |
+
+`openat`/`openat2` 增加了与内核同序的入口校验：`O_PATH`、非法访问模式、缺 `O_DIRECTORY` 的 `__O_TMPFILE`、`openat2` 的 `usize > PAGE_SIZE` 均在内核 `getname()` 之前返回，因此不再读取用户路径。完整分析见[泄漏分析](../docs/LEAK-ANALYSIS.md)。
+
 ## 1.0.6 精确删除防护
 
 `FX-Protext-v1.0.6.kpm` 是单个 ARM64 KPM，沿用 `1.0.5` 的分区和基带策略。**先卸载同名旧版，参数留空，开机后临时加载。** 本版尚未在真机验证。不要在手机上执行针对这些目录的删除测试。

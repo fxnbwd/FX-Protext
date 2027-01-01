@@ -14,6 +14,18 @@
  * The block-layer hooks cover write_iter, fallocate and destructive block
  * ioctls even when a caller opened the device through a relative or vendor
  * alias path. Recovery, fastboot and bootloader traffic remain outside KPM.
+ *
+ * 1.0.7 drops every hook on syscall 45. On ARM64 that number is both
+ * __NR_truncate and __NR_supercall, so a pathname read there is observable by
+ * a supercall probe as an "unexpected" user-page fault. Truncate protection
+ * moved to vfs_truncate(); the open hooks now replicate the kernel's
+ * pre-getname rejections and never touch a pathname the kernel would not read.
+ *
+ * clang lays the KPM_* info globals out in the reverse of the gcc order used by
+ * 1.0.0 .. 1.0.6, which makes managers show the module name with an empty
+ * version. The link step re-normalizes .kpm.info to the shipped order
+ * (tests/kpm_info_normalize.py); that is build hygiene only, the hooks above
+ * are unchanged.
  */
 
 #include <compiler.h>
@@ -50,9 +62,9 @@ static int g_oplus_b;
 #endif
 #ifdef FXG_DIRECT
 #ifdef FXG_EXACT_RM
-#define FXG_VERSION "1.0.6"
+#define FXG_VERSION "1.0.7"
 #else
-#define FXG_VERSION "1.0.5"
+#define FXG_VERSION "1.0.7"
 #endif
 #define FXG_DESCRIPTION "内核层危险格机指令防护KPM"
 #elif defined(FXG_HYBRID)
@@ -94,12 +106,15 @@ KPM_DESCRIPTION(FXG_DESCRIPTION);
 #define FXG_HOOK_OPEN 0x01u
 #define FXG_HOOK_OPENAT 0x02u
 #define FXG_HOOK_CREAT 0x04u
-#define FXG_HOOK_TRUNCATE 0x08u
+/* 0x08 / 0x100 retired in 1.0.7: they marked the syscall-45 truncate hooks.
+ * The bits are kept so existing status parsers keep their numbering, but they
+ * are never set again. See FXG_NR_SUPERCALL below. */
+#define FXG_HOOK_TRUNCATE_RETIRED 0x08u
 #define FXG_HOOK_OPENAT2 0x10u
 #define FXG_HOOK_COMPAT_OPEN 0x20u
 #define FXG_HOOK_COMPAT_OPENAT 0x40u
 #define FXG_HOOK_COMPAT_CREAT 0x80u
-#define FXG_HOOK_COMPAT_TRUNCATE 0x100u
+#define FXG_HOOK_COMPAT_TRUNCATE_RETIRED 0x100u
 #define FXG_HOOK_COMPAT_OPENAT2 0x200u
 #define FXG_HOOK_BLK_WRITE_ITER 0x400u
 #define FXG_HOOK_BLK_IOCTL 0x800u
@@ -124,9 +139,6 @@ KPM_DESCRIPTION(FXG_DESCRIPTION);
 #ifndef __NR_compat_creat
 #define __NR_compat_creat 8
 #endif
-#ifndef __NR_compat_truncate
-#define __NR_compat_truncate 92
-#endif
 #ifndef __NR_compat_openat
 #define __NR_compat_openat 322
 #endif
@@ -135,9 +147,16 @@ KPM_DESCRIPTION(FXG_DESCRIPTION);
 #endif
 /* `creat` is not a native AArch64 syscall; it is provided by the compat ABI.
  * Do not invent a native number here (85 is timerfd_create on AArch64). */
-#ifndef __NR_truncate
-#define __NR_truncate 45
-#endif
+
+/* Retired on purpose. On ARM64, __NR_truncate is 45 and so is __NR_supercall:
+ * KernelPatch/APatch authenticate the SuperKey through the very same slot.
+ * Any hook on 45 that reads arg0 (the key pointer, or the pathname of a real
+ * truncate) makes a probe distinguishable, because the kernel itself rejects a
+ * supercall probe before getname(). 1.0.7 therefore registers nothing on 45 or
+ * on the ARM32 truncate slot 92; truncate protection lives in vfs_truncate(),
+ * which only ever reads kernel memory. Do not reintroduce a hook here. */
+#define FXG_NR_SUPERCALL 45
+#define FXG_NR_COMPAT_TRUNCATE 92
 
 static char g_targets[FXG_MAX_TARGETS][FXG_TARGET_LEN];
 static int g_target_count;
@@ -451,6 +470,46 @@ static int write_flags(unsigned long flags)
            (flags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
 }
 
+#ifndef O_PATH
+#define O_PATH 010000000UL
+#endif
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000UL | O_DIRECTORY)
+#endif
+/* __O_TMPFILE on its own, without the O_DIRECTORY it is normally or-ed with. */
+#define FXG___O_TMPFILE (O_TMPFILE & ~(unsigned long)O_DIRECTORY)
+
+/* Mirror the open(2) rejections that happen *before* getname().
+ *
+ * This is not an optimization. A probe page is only populated when somebody
+ * reads it, so a call the kernel answers with -EINVAL before touching the
+ * pathname must not reach copy_user_path() either: openat(dfd, page, O_PATH)
+ * and openat(dfd, page, 3) both fail without a read on a stock kernel, and a
+ * single copy here turns them into "Target call: 0 -> 1, unexpected read".
+ *
+ * Returning 1 means "this call cannot produce a block-device write, do not read
+ * the user pointer". Every remaining case still goes through the full check,
+ * so nothing that could open a device for writing is skipped. */
+static int open_is_harmless(unsigned long flags)
+{
+    unsigned long access = flags & O_ACCMODE;
+
+    /* An O_PATH descriptor can never be written through, and the kernel
+     * rejects O_PATH combined with any of the flags below. */
+    if (flags & O_PATH)
+        return 1;
+    if (access == O_RDONLY)
+        return (flags & (O_CREAT | O_TRUNC | O_APPEND)) == 0;
+    /* Access mode 3 is invalid: build_open_flags() fails before getname(). */
+    if (access == 3)
+        return 1;
+    /* __O_TMPFILE without O_DIRECTORY is -EINVAL before getname(), and an
+     * unnamed temporary file is never a block device. */
+    if ((flags & FXG___O_TMPFILE) && !(flags & O_DIRECTORY))
+        return 1;
+    return 0;
+}
+
 #ifdef FXG_RMT_PROFILE
 static long fxg_exit(void *reserved);
 static void deny_match(void *fargs);
@@ -505,6 +564,10 @@ static void deny_open(void *fargs)
     deny_match(fargs);
 }
 
+/* Truncate protection used to be a syscall-45 hook. That slot is the supercall
+ * entry, so it is now wrapped at the VFS layer instead. */
+#include "fxg_vfs_trunc.h"
+
 #ifdef __NR_open
 static void before_open(hook_fargs3_t *args, void *udata)
 {
@@ -514,7 +577,10 @@ static void before_open(hook_fargs3_t *args, void *udata)
 
     (void)udata;
 
-    if (!write_flags(flags) || !copy_user_path(path, filename))
+    /* open_is_harmless() runs before the copy so a call the kernel refuses
+     * without reading the pathname never touches the caller's page. */
+    if (!write_flags(flags) || open_is_harmless(flags) ||
+        !copy_user_path(path, filename))
         return;
     if (open_matches(path, flags))
         deny_match(args);
@@ -529,7 +595,10 @@ static void before_openat(hook_fargs4_t *args, void *udata)
 
     (void)udata;
 
-    if (!write_flags(flags) || !copy_user_path(path, filename))
+    /* open_is_harmless() runs before the copy so a call the kernel refuses
+     * without reading the pathname never touches the caller's page. */
+    if (!write_flags(flags) || open_is_harmless(flags) ||
+        !copy_user_path(path, filename))
         return;
     if (open_matches(path, flags))
         deny_open(args);
@@ -554,9 +623,14 @@ static void before_openat2(hook_fargs4_t *args, void *udata)
 
     if (!how || size < sizeof(*how) || !g_copy_from_user)
         return;
+    /* -E2BIG is decided before the pathname is looked at. Copying "how" or the
+     * name in this case would populate a page the kernel never touches. */
+    if (size > 4096)
+        return;
     /* Only the first u64 is needed. It can contain embedded NULs. */
     if (g_copy_from_user(&flags, how, sizeof(flags)) != 0 ||
-        !write_flags((unsigned long)flags))
+        !write_flags((unsigned long)flags) ||
+        open_is_harmless((unsigned long)flags))
         return;
     if (copy_user_path(path, filename) && open_matches(path, flags))
         deny_open(args);
@@ -577,19 +651,6 @@ static void before_creat(hook_fargs2_t *args, void *udata)
 }
 #endif
 
-static void before_truncate(hook_fargs2_t *args, void *udata)
-{
-    const char __user *filename = (typeof(filename))syscall_argn(args, 0);
-    char path[FXG_PATH_LEN];
-
-    (void)udata;
-
-    if (!copy_user_path(path, filename))
-        return;
-    if (overwrite_matches(path))
-        deny_open(args);
-}
-
 static void before_compat_open(hook_fargs3_t *args, void *udata)
 {
     const char __user *filename = (typeof(filename))syscall_argn(args, 0);
@@ -598,7 +659,10 @@ static void before_compat_open(hook_fargs3_t *args, void *udata)
 
     (void)udata;
 
-    if (!write_flags(flags) || !copy_user_path(path, filename))
+    /* open_is_harmless() runs before the copy so a call the kernel refuses
+     * without reading the pathname never touches the caller's page. */
+    if (!write_flags(flags) || open_is_harmless(flags) ||
+        !copy_user_path(path, filename))
         return;
     if (open_matches(path, flags))
         deny_open(args);
@@ -612,26 +676,16 @@ static void before_compat_openat(hook_fargs4_t *args, void *udata)
 
     (void)udata;
 
-    if (!write_flags(flags) || !copy_user_path(path, filename))
+    /* open_is_harmless() runs before the copy so a call the kernel refuses
+     * without reading the pathname never touches the caller's page. */
+    if (!write_flags(flags) || open_is_harmless(flags) ||
+        !copy_user_path(path, filename))
         return;
     if (open_matches(path, flags))
         deny_open(args);
 }
 
 static void before_compat_creat(hook_fargs2_t *args, void *udata)
-{
-    const char __user *filename = (typeof(filename))syscall_argn(args, 0);
-    char path[FXG_PATH_LEN];
-
-    (void)udata;
-
-    if (!copy_user_path(path, filename))
-        return;
-    if (overwrite_matches(path))
-        deny_open(args);
-}
-
-static void before_compat_truncate(hook_fargs2_t *args, void *udata)
 {
     const char __user *filename = (typeof(filename))syscall_argn(args, 0);
     char path[FXG_PATH_LEN];
@@ -877,7 +931,9 @@ static long fxg_init(const char *args, const char *event, void *reserved)
 #ifdef __NR_creat
     install_optional(__NR_creat, 2, before_creat, FXG_HOOK_CREAT, "creat");
 #endif
-    install_optional(__NR_truncate, 2, before_truncate, FXG_HOOK_TRUNCATE, "truncate");
+    /* Never a syscall hook on FXG_NR_SUPERCALL (45): that is the KernelPatch
+     * authentication slot, and reading its arg0 is what the detector saw. */
+    install_vfs_truncate();
 #ifdef __NR_open
     install_optional(__NR_open, 3, before_open, FXG_HOOK_OPEN, "open");
 #endif
@@ -890,8 +946,6 @@ static long fxg_init(const char *args, const char *event, void *reserved)
                                 FXG_HOOK_COMPAT_OPEN, "open");
         install_compat_optional(__NR_compat_creat, 2, before_compat_creat,
                                 FXG_HOOK_COMPAT_CREAT, "creat");
-        install_compat_optional(__NR_compat_truncate, 2, before_compat_truncate,
-                                FXG_HOOK_COMPAT_TRUNCATE, "truncate");
         install_compat_optional(__NR_compat_openat, 4, before_compat_openat,
                                 FXG_HOOK_COMPAT_OPENAT, "openat");
     } else {
@@ -982,13 +1036,13 @@ static long fxg_init(const char *args, const char *event, void *reserved)
 /* Avoid SDK printf imports and never report an incomplete status as valid. */
 struct status_line {
 #ifdef FXG_EXACT_RM
-    char data[448];
+    char data[512];
 #elif defined(FXG_DYNAMIC_BTF)
-    char data[352];
+    char data[384];
 #elif defined(FXG_RMT_PROFILE)
-    char data[256];
+    char data[288];
 #else
-    char data[192];
+    char data[224];
 #endif
     int len;
 };
@@ -1046,6 +1100,15 @@ static long fxg_ctl0(const char *ctl_args, char __user *out_msg, int outlen)
     status_number(&out, __atomic_load_n(&g_matched, __ATOMIC_RELAXED), 10);
     status_text(&out, " denied=");
     status_number(&out, __atomic_load_n(&g_denied, __ATOMIC_RELAXED), 10);
+    /* trunc=vfs means vfs_truncate() is wrapped and syscall 45 was left alone;
+     * trunc=off means neither, so truncate(2) relies on the open and block
+     * hooks only. */
+    status_text(&out, " trunc=");
+    status_text(&out, trunc_coverage());
+    status_text(&out, " trunc_denied=");
+    status_number(&out, __atomic_load_n(&g_trunc_denied, __ATOMIC_RELAXED), 10);
+    status_text(&out, " trunc_miss=");
+    status_number(&out, __atomic_load_n(&g_trunc_miss, __ATOMIC_RELAXED), 10);
 #if defined(FXG_HYBRID) || defined(FXG_DIRECT)
     status_text(&out, g_oplus_b ? " btf=dynamic profile=" : " btf=unused profile=");
     status_text(&out, selected_profile);
@@ -1100,8 +1163,8 @@ static long fxg_exit(void *reserved)
     if (g_hooks & FXG_HOOK_CREAT)
         unhook_syscalln(__NR_creat, before_creat, NULL);
 #endif
-    if (g_hooks & FXG_HOOK_TRUNCATE)
-        unhook_syscalln(__NR_truncate, before_truncate, NULL);
+    /* Nothing to unwind on syscall 45: this build never hooked it. */
+    remove_vfs_truncate();
 #ifdef __NR_open
     if (g_hooks & FXG_HOOK_OPEN)
         unhook_syscalln(__NR_open, before_open, NULL);
@@ -1114,8 +1177,6 @@ static long fxg_exit(void *reserved)
         unhook_compat_syscalln(__NR_compat_open, before_compat_open, NULL);
     if (g_hooks & FXG_HOOK_COMPAT_CREAT)
         unhook_compat_syscalln(__NR_compat_creat, before_compat_creat, NULL);
-    if (g_hooks & FXG_HOOK_COMPAT_TRUNCATE)
-        unhook_compat_syscalln(__NR_compat_truncate, before_compat_truncate, NULL);
     if (g_hooks & FXG_HOOK_COMPAT_OPENAT2)
         unhook_compat_syscalln(__NR_compat_openat2, before_openat2, NULL);
     remove_block_io();
